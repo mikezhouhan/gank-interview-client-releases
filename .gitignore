@@ -1,0 +1,16 @@
+.DS_Store
+.env
+.env.*
+login.sh
+.venv/
+__pycache__/
+*.pyc
+.cos.yaml
+*.pem
+*.key
+*.p12
+*.pfx
+/source/
+/SOURCE_SHA
+/sealed/
+/packages/

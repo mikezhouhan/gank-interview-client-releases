@@ -271,5 +271,5 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check-tag.sh "$TAG"
-          gh release create "$TAG" packages/* --draft --latest=false --title "$PRODUCT $TAG" --notes "Desktop source $DESKTOP_SOURCE_SHA"
+          gh release create "$TAG" packages/* --target "$GITHUB_SHA" --draft --latest=false --title "$PRODUCT $TAG" --notes "Desktop source $DESKTOP_SOURCE_SHA"
           gh release view "$TAG" --json isDraft,assets --jq '.isDraft and (.assets|length==11)' | grep -qx true

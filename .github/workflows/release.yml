@@ -172,9 +172,13 @@ jobs:
 
       # Cache only after the packaged checks pass. Cleanup is fail-closed: an
       # unavailable/unclean cache may be skipped, but can never upload private artifacts.
+      # Both editions restore the same platform cache. Only one should reserve it.
       - name: Prepare public Rust dependency cache
         id: rust-cache-ready
-        if: steps.rust-cache.outputs.cache-primary-key != '' && steps.rust-cache.outputs.cache-hit != 'true'
+        if: >-
+          (inputs.edition != 'both' || matrix.edition == 'standard') &&
+          steps.rust-cache.outputs.cache-primary-key != '' &&
+          steps.rust-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         run: node scripts/rust-dependency-cache.cjs clean
 

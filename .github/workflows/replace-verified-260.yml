@@ -1,0 +1,106 @@
+name: Replace verified v2.6.0 and v2.6.1 attachments
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      backup_certificate:
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: replace-verified-260
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'mikezhouhan/gank-interview-client-releases' && github.ref == 'refs/heads/main' && inputs.source_sha == '2a03ecc9b1c40d7a6ee86672f318e4771a380e18'
+    environment: default
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "23"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check pinned verification tools and install dependencies
+        env:
+          RECIPIENT: ${{ inputs.backup_certificate }}
+        run: |
+          printf '%s' "$RECIPIENT" | base64 -d > recipient.crt
+          echo '9dcd34cae02b722bc744d0f9423c3a71be1d4321af48b17f04ed00f3a34e6ce5  recipient.crt' | sha256sum -c -
+          git diff --exit-code e4988772d3a19a020d80af6a2edbd12a57453181 HEAD -- scripts/transfer.cjs scripts/snapshot.py scripts/release-sync
+          python -m pip install --disable-pip-version-check --quiet requests PyYAML cryptography
+      - name: Get the same source snapshot as the verified build
+        env:
+          GH_TOKEN: ${{ secrets.DESKTOP_ARTIFACTS_READ || secrets.PRIVATE_REPO_ACCESS_TOKEN }}
+          ARTIFACT_ID: "16662020034"
+          ARTIFACT_DIGEST: "sha256:da9063bb94d63edd8174e39b1220eb8e1180cb409af963ad8202a37efc55f3ca"
+          DESKTOP_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python scripts/snapshot.py fetch
+      - name: Install the original signing verification dependencies
+        working-directory: source
+        run: npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+      - name: Validate build provenance and back up both releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python scripts/replace-verified-260.py backup
+          tar -cf - backup | openssl cms -encrypt -binary -aes-256-cbc -stream -outform DER -out rollback.cms recipient.crt
+          test -s rollback.cms
+      - name: Preserve encrypted originals before changing any assets
+        id: archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-originals-${{ github.run_attempt }}
+          path: rollback.cms
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Download the six sealed packages from the successful verification
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 49079776365
+          pattern: sealed-*
+          path: transfers
+          github-token: ${{ github.token }}
+      - name: Authenticate the original build, signatures and both feeds for each edition
+        env:
+          DESKTOP_TRANSFER_KEY: ${{ secrets.DESKTOP_TRANSFER_KEY }}
+          DESKTOP_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          cmp scripts/release-sync/update-trust.json source/build/update-trust.json
+          assemble() {
+            local edition="$1" product="$2" tag="$3"
+            mkdir -p "ready/$tag" "inputs/$tag"
+            cp transfers/sealed-"$edition"-*/*.sealed "inputs/$tag/"
+            node - "$product" "$tag" <<'NODE'
+          const { transfer } = require('./scripts/transfer.cjs');
+          const [product, tag] = process.argv.slice(2);
+          for (const platform of ['windows', 'mac-arm64', 'mac-x64']) {
+            const context = { run: '49079776365', sha: process.env.DESKTOP_SOURCE_SHA, platform, product, version: tag.slice(1) };
+            transfer('open', context, process.env.DESKTOP_TRANSFER_KEY, 'inputs/' + tag, 'ready/' + tag);
+          }
+          NODE
+            env -u DESKTOP_TRANSFER_KEY node source/scripts/verify-release-pair.cjs "ready/$tag" "$product" "$tag"
+          }
+          assemble standard GankInterview v2.6.0
+          assemble no-one Desktophelper v2.6.1
+      - name: Replace the attachments and verify all 22 digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT: ${{ steps.archive.outputs.artifact-id }}
+        run: |
+          test -n "$RECEIPT"
+          python scripts/replace-verified-260.py replace
+          cat verified-digests.json

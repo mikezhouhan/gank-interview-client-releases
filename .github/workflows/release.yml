@@ -1,16 +1,275 @@
-name: Verify private snapshot transport
+name: Build desktop
+run-name: Desktop · ${{ inputs.edition }} · ${{ inputs.mode }} · ${{ inputs.source_sha || 'latest export' }}
 on:
   workflow_dispatch:
-permissions: {}
+    inputs:
+      edition:
+        description: 构建版本
+        type: choice
+        options: [both, standard, no-one]
+        default: both
+      source_sha:
+        description: 主仓完整提交号，留空使用最近一次客户端导出
+        type: string
+        required: false
+      mode:
+        description: 草稿或仅验证
+        type: choice
+        options: [draft, verify]
+        default: draft
+      full_validation:
+        description: 完整成品验证
+        type: boolean
+        default: true
+permissions:
+  contents: read
+
 jobs:
-  check:
-    environment: default
+  prepare:
     runs-on: ubuntu-latest
+    environment: default
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
+      artifact_id: ${{ steps.source.outputs.artifact_id }}
+      digest: ${{ steps.source.outputs.digest }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      products: ${{ steps.plan.outputs.products }}
     steps:
-      - name: Verify Actions read access (metadata only)
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve one private export
+        id: source
         env:
           GH_TOKEN: ${{ secrets.DESKTOP_ARTIFACTS_READ || secrets.PRIVATE_REPO_ACCESS_TOKEN }}
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+          MODE: ${{ inputs.mode }}
+        run: python scripts/snapshot.py resolve
+      - name: Freeze products and verify tag availability
+        id: plan
+        env:
+          DESKTOP_SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          DESKTOP_EDITION: ${{ inputs.edition }}
+          MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/mikezhouhan/gankinterview/actions/artifacts?per_page=10" --jq '.artifacts | any(.name | startswith("desktop-"))' | grep -qx true
-          echo 'Snapshot available'
+          node source/scripts/check-workspace-release.cjs --snapshot > "$RUNNER_TEMP/plan.json"
+          echo "matrix=$(jq -c .matrix "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "products=$(jq -c .products "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "Desktop source · $DESKTOP_SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.products[] | "- \(.product) \(.tag)"' "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == draft ]]; then
+            for tag in $(jq -r '.products[].tag' "$RUNNER_TEMP/plan.json"); do
+              bash scripts/check-tag.sh "$tag"
+            done
+          fi
+
+  release:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    environment: default
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: source
+    env:
+      DESKTOP_EDITION: ${{ matrix.edition }}
+      DESKTOP_PLATFORM: ${{ matrix.platform }}
+      DESKTOP_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      RELEASE_PRODUCT: ${{ matrix.product }}
+      RELEASE_TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify and extract pinned source
+        working-directory: .
+        run: python scripts/snapshot.py fetch
+        env:
+          GH_TOKEN: ${{ secrets.DESKTOP_ARTIFACTS_READ || secrets.PRIVATE_REPO_ACCESS_TOKEN }}
+          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.prepare.outputs.digest }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 23
+      - name: Generate isolated package metadata
+        run: node scripts/edition.cjs configure ${{ matrix.edition }} ${{ matrix.platform }}
+      - name: Check identity and signing key before install
+        run: node scripts/release-preflight.cjs --check-signing-key
+        env:
+          GANK_UPDATE_SIGNING_KEY: ${{ secrets.GANK_UPDATE_SIGNING_KEY }}
+      - run: npm ci --legacy-peer-deps
+      - name: Identify Rust cache compiler
+        id: rust-compiler
+        run: node scripts/rust-dependency-cache.cjs key
+
+      - name: Restore public Rust dependencies
+        id: rust-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache/index.crates.io-*
+            ~/.cargo/registry/index/index.crates.io-*
+            source/native/gank-core/target
+          key: desktop-rust-v2-${{ matrix.platform }}-${{ steps.rust-compiler.outputs.compiler }}-${{ hashFiles('source/native/gank-core/Cargo.lock', 'source/native/gank-core/Cargo.toml', 'source/native/gank-core-macros/Cargo.toml', 'source/native/vendor/napi-2.16.17/Cargo.toml', 'source/scripts/build-rust-core.cjs', 'source/scripts/rust-dependency-cache.cjs') }}
+          restore-keys: |
+            desktop-rust-v2-${{ matrix.platform }}-${{ steps.rust-compiler.outputs.compiler }}-
+
+      - name: Build Mac
+        if: matrix.platform == 'mac-x64' || matrix.platform == 'mac-arm64'
+        run: npm run package-mac -- --publish=never
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          GANK_UPDATE_SIGNING_KEY: ${{ secrets.GANK_UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify main-process keyboard tap module
+        if: matrix.platform == 'mac-x64' || matrix.platform == 'mac-arm64'
+        shell: bash
+        run: |
+          APP_PATH=$(find release -type d -name '*.app' -print -quit)
+          test -n "$APP_PATH"
+          TAP_MODULE="$APP_PATH/Contents/Frameworks/macos_keyboard_tap.node"
+          test -f "$TAP_MODULE"
+          codesign -dv --verbose=4 "$TAP_MODULE"
+          codesign --verify --strict --verbose=4 "$TAP_MODULE"
+          codesign --verify --deep --strict --verbose=4 "$APP_PATH"
+
+      - name: Submit app for notarization
+        id: notarization
+        if: matrix.platform == 'mac-x64' || matrix.platform == 'mac-arm64'
+        timeout-minutes: 16
+        run: node scripts/notarize-release.cjs submit ${{ matrix.platform }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Build Windows
+        if: matrix.platform == 'windows'
+        run: npm run package-win -- --publish=never
+        env:
+          GANK_UPDATE_SIGNING_KEY: ${{ secrets.GANK_UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test packaged modules (offline)
+        timeout-minutes: 18
+        run: node scripts/test-built-package.cjs
+        env:
+          GANK_PACKAGE_CHECKS: ${{ github.event.inputs.full_validation == 'true' && 'full' || 'smoke' }}
+
+      # Cache only after the packaged checks pass. Cleanup is fail-closed: an
+      # unavailable/unclean cache may be skipped, but can never upload private artifacts.
+      - name: Prepare public Rust dependency cache
+        id: rust-cache-ready
+        if: steps.rust-cache.outputs.cache-primary-key != '' && steps.rust-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: node scripts/rust-dependency-cache.cjs clean
+
+      - name: Save public Rust dependencies
+        if: steps.rust-cache.outputs.cache-primary-key != '' && steps.rust-cache.outputs.cache-hit != 'true' && steps.rust-cache-ready.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache/index.crates.io-*
+            ~/.cargo/registry/index/index.crates.io-*
+            source/native/gank-core/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      # Apple processes the submission while the offline packaged checks run.
+      # Publishing below requires both the tests and an Accepted verdict.
+      - name: Wait for notarization acceptance
+        if: matrix.platform == 'mac-x64' || matrix.platform == 'mac-arm64'
+        timeout-minutes: 92
+        run: node scripts/notarize-release.cjs wait
+        env:
+          NOTARIZATION_ID: ${{ steps.notarization.outputs.submission_id }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Encrypt completed installers for temporary transfer
+        working-directory: .
+        run: node scripts/transfer.cjs seal
+        env:
+          PRODUCT: ${{ matrix.product }}
+          TAG: ${{ matrix.tag }}
+          DESKTOP_TRANSFER_KEY: ${{ secrets.DESKTOP_TRANSFER_KEY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-${{ matrix.edition }}-${{ matrix.platform }}
+          path: sealed/*.sealed
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  assemble:
+    needs: [prepare, release]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    environment: default
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.products) }}
+    concurrency:
+      group: desktop-draft-${{ matrix.tag }}
+      cancel-in-progress: false
+    env:
+      PRODUCT: ${{ matrix.product }}
+      TAG: ${{ matrix.tag }}
+      DESKTOP_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Get the same verification tools and public key
+        run: python scripts/snapshot.py fetch
+        env:
+          GH_TOKEN: ${{ secrets.DESKTOP_ARTIFACTS_READ || secrets.PRIVATE_REPO_ACCESS_TOKEN }}
+          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.prepare.outputs.digest }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 23
+      - run: npm ci --ignore-scripts --legacy-peer-deps --no-audit
+        working-directory: source
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sealed-${{ matrix.edition }}-*
+          merge-multiple: true
+          path: sealed
+      - name: Require all three authenticated bundles
+        run: node scripts/transfer.cjs open
+        env:
+          DESKTOP_TRANSFER_KEY: ${{ secrets.DESKTOP_TRANSFER_KEY }}
+      - name: Verify signatures, byte lengths and both update feeds
+        run: node source/scripts/verify-release-pair.cjs packages "$PRODUCT" "$TAG"
+      - name: Create a new draft without replacing existing tags
+        if: inputs.mode == 'draft' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-tag.sh "$TAG"
+          gh release create "$TAG" packages/* --draft --latest=false --title "$PRODUCT $TAG" --notes "Desktop source $DESKTOP_SOURCE_SHA"
+          gh release view "$TAG" --json isDraft,assets --jq '.isDraft and (.assets|length==11)' | grep -qx true

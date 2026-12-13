@@ -26,6 +26,7 @@ permissions:
 
 jobs:
   prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: default
     outputs:
@@ -46,7 +47,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DESKTOP_ARTIFACTS_READ || secrets.PRIVATE_REPO_ACCESS_TOKEN }}
           REQUESTED_SHA: ${{ inputs.source_sha }}
-          MODE: ${{ inputs.mode }}
         run: python scripts/snapshot.py resolve
       - name: Freeze products and verify tag availability
         id: plan

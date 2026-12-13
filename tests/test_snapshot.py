@@ -33,6 +33,12 @@ def make_export(root, name="scripts/edition.cjs", link=False, checksum=None):
 
 
 class ExportTests(TestCase):
+    def test_reject_non_main_before_network(self):
+        with mock.patch.object(snapshot, "api") as request:
+            with self.assertRaises(ValueError):
+                snapshot.resolve("feature", SHA)
+            request.assert_not_called()
+
     def test_pinned_source(self):
         run = dict(
             path=snapshot.WORKFLOW,

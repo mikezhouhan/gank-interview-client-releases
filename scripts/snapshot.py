@@ -35,8 +35,8 @@ def resolve(branch, requested):
     params = {"branch": branch, "per_page": 100}
     if requested:
         params["head_sha"] = requested
-    # Before the first merge the workflow only exists on the migration branch.
-    endpoint = "runs?" if branch != "main" else "workflows/desktop-source.yml/runs?"
+    require(branch == "main", "Desktop exports must come from main")
+    endpoint = "workflows/desktop-source.yml/runs?"
     runs = api(endpoint + urllib.parse.urlencode(params))["workflow_runs"]
     run = next(
         (
@@ -112,13 +112,9 @@ def unpack(blob, meta, dest):
 def main():
     env = os.environ
     require(len(sys.argv) == 2 and sys.argv[1] in ("resolve", "fetch"), "Expected resolve or fetch")
+    require(env["GITHUB_REF"] == "refs/heads/main", "Build workflow must run from main")
     if sys.argv[1] == "resolve":
-        branch = "main"
-        if env["GITHUB_REF"] == "refs/heads/codex/monorepo-migration" and env["MODE"] == "verify":
-            branch = "codex/monorepo-migration"
-        else:
-            require(env["GITHUB_REF"] == "refs/heads/main", "Build workflow must run from main")
-        meta = resolve(branch, env.get("REQUESTED_SHA", ""))
+        meta = resolve("main", env.get("REQUESTED_SHA", ""))
     else:
         meta = dict(
             source_sha=env["DESKTOP_SOURCE_SHA"],
